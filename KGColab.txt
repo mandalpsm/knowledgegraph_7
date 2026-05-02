@@ -1,0 +1,264 @@
+# ==========================================
+# LIS KNOWLEDGE GRAPH AUTO-BUILDER
+# For 27,839+ Records - Complete Pipeline
+# ==========================================
+
+# STEP 1: Install Dependencies
+!pip install -q neo4j pandas numpy pyvis networkx scikit-learn sentence-transformers tqdm
+
+# STEP 2: Upload Your File
+from google.colab import files
+import pandas as pd
+import io
+
+print("📁 Please upload your CSV/Excel file...")
+uploaded = files.upload()
+
+filename = list(uploaded.keys())[0]
+if filename.endswith('.csv'):
+    df = pd.read_csv(io.BytesIO(uploaded[filename]))
+else:
+    df = pd.read_excel(io.BytesIO(uploaded[filename]))
+
+print(f"✅ Loaded {len(df)} records")
+print(f"Columns detected: {list(df.columns)}")
+
+# STEP 3: Automatic Schema Mapping
+print("\n🔧 Mapping your data to Knowledge Graph schema...")
+
+# Auto-detect columns (handles variations like 'Title', 'Article_Title', etc.)
+column_mapping = {}
+for col in df.columns:
+    col_lower = col.lower().replace(' ', '_')
+    if any(x in col_lower for x in ['doi', 'digital_object']):
+        column_mapping['doi'] = col
+    elif any(x in col_lower for x in ['title', 'article_title']):
+        column_mapping['title'] = col
+    elif any(x in col_lower for x in ['author', 'creator']):
+        column_mapping['authors'] = col
+    elif any(x in col_lower for x in ['year', 'date', 'publication_year']):
+        column_mapping['year'] = col
+    elif any(x in col_lower for x in ['journal', 'source', 'publication']):
+        column_mapping['journal'] = col
+    elif any(x in col_lower for x in ['keyword', 'subject', 'mesh']):
+        column_mapping['keywords'] = col
+    elif any(x in col_lower for x in ['citation', 'cite', 'reference']):
+        column_mapping['citations'] = col
+
+print(f"Mapped columns: {column_mapping}")
+
+# STEP 4: Data Cleaning & Normalization
+import re
+from datetime import datetime
+
+def clean_authors(author_str):
+    if pd.isna(author_str):
+        return []
+    # Handle multiple separators
+    authors = re.split(r';\s*|,\s*(?=[A-Z])| and |&', str(author_str))
+    return [a.strip() for a in authors if len(a.strip()) > 2]
+
+def extract_keywords(keyword_str):
+    if pd.isna(keyword_str):
+        return []
+    # Split by common delimiters
+    kws = re.split(r';\s*|,\s*|•|\|', str(keyword_str))
+    return [k.strip().lower() for k in kws if len(k.strip()) > 1]
+
+# Apply cleaning
+df['authors_list'] = df[column_mapping.get('authors', 'authors')].apply(clean_authors)
+df['keywords_list'] = df[column_mapping.get('keywords', 'keywords')].apply(extract_keywords)
+df['year'] = pd.to_numeric(df[column_mapping.get('year', 'year')], errors='coerce').fillna(0).astype(int)
+
+# STEP 5: Generate Semantic Embeddings (for meaningful connections)
+from sentence_transformers import SentenceTransformer
+import numpy as np
+from tqdm import tqdm
+
+print("🧠 Generating semantic embeddings (this takes 3-5 minutes for 27k records)...")
+model = SentenceTransformer('all-MiniLM-L6-v2')
+
+# Combine title and keyword for semantic meaning
+texts = (df[column_mapping.get('title', 'title')].fillna('') + ' ' +
+         df[column_mapping.get('keywords', 'keywords')].fillna('')).tolist()
+
+embeddings = model.encode(texts, show_progress_bar=True, batch_size=64)
+df['embedding'] = list(embeddings)
+
+# STEP 6: Build NetworkX Graph (in-memory, then export)
+import networkx as nx
+
+print("🕸️ Building Knowledge Graph with meaningful connections...")
+
+G = nx.Graph()
+
+# Add Article Nodes
+for idx, row in tqdm(df.iterrows(), total=len(df)):
+    article_id = f"article_{idx}"
+    G.add_node(article_id,
+               type='article',
+               title=str(row[column_mapping.get('title', 'title')])[:200],
+               year=int(row['year']),
+               citations=int(row.get(column_mapping.get('citations', 'citations'), 0)),
+               embedding=row['embedding'])
+
+    # Add Author Nodes and Edges
+    for author in row['authors_list']:
+        if author:
+            author_id = f"author_{hash(author) % 1000000}"
+            G.add_node(author_id, type='author', name=author)
+            G.add_edge(article_id, author_id, relation='AUTHORED_BY')
+
+    # Add Keyword Nodes and Edges
+    for keyword in row['keywords_list']:
+        if keyword:
+            kw_id = f"kw_{hash(keyword) % 100000}"
+            G.add_node(kw_id, type='keyword', term=keyword)
+            G.add_edge(article_id, kw_id, relation='HAS_KEYWORD')
+
+# STEP 7: Create Semantic Similarity Edges (The "Meaningful" Connections)
+from sklearn.metrics.pairwise import cosine_similarity
+
+print("🔗 Calculating semantic similarities (top-k nearest neighbors)...")
+embeddings_matrix = np.array(df['embedding'].tolist())
+
+# Use efficient blocking by year to reduce comparisons
+for year_group, group_df in df.groupby('year'):
+    if year_group == 0:
+        continue
+
+    indices = group_df.index.tolist()
+    group_embeddings = embeddings_matrix[indices]
+
+    # Calculate similarity within same year groups
+    similarities = cosine_similarity(group_embeddings)
+
+    # Add top-3 similar articles as edges
+    for i, idx in enumerate(indices):
+        article_id = f"article_{idx}"
+        sim_scores = similarities[i]
+        top_indices = np.argsort(sim_scores)[-4:-1]  # Top 3 (excluding self)
+
+        for j in top_indices:
+            if sim_scores[j] > 0.7:  # Threshold for meaningful similarity
+                other_idx = indices[j]
+                other_article = f"article_{other_idx}"
+                G.add_edge(article_id, other_article,
+                          relation='SEMANTICALLY_SIMILAR',
+                          weight=float(sim_scores[j]))
+
+print(f"✅ Graph built: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+
+# STEP 8: Detect Communities (Research Clusters)
+print("🎯 Detecting research communities...")
+communities = nx.community.louvain_communities(G, seed=123)
+community_map = {}
+for comm_id, comm_nodes in enumerate(communities):
+    for node in comm_nodes:
+        community_map[node] = comm_id
+
+# Add community info to nodes
+for node in G.nodes():
+    G.nodes[node]['community'] = community_map.get(node, -1)
+
+# STEP 9: Interactive Visualization
+from pyvis.network import Network
+import random
+
+print("🌐 Creating interactive visualization...")
+net = Network(height="800px", width="100%", bgcolor="#ffffff", font_color="black")
+
+# Color mapping
+color_map = {
+    'article': '#e74c3c',
+    'author': '#3498db',
+    'keyword': '#2ecc71'
+}
+
+# Sample for visualization (if too large)
+if len(G.nodes) > 3000:
+    # Show ego network of most cited papers + their neighbors
+    top_cited = sorted([(n, d) for n, d in G.nodes(data=True)
+                       if d.get('type') == 'article'],
+                      key=lambda x: x[1].get('citations', 0),
+                      reverse=True)[:100]
+
+    nodes_to_show = set()
+    for node, _ in top_cited:
+        nodes_to_show.add(node)
+        nodes_to_show.update(list(G.neighbors(node)))
+    subgraph = G.subgraph(nodes_to_show)
+else:
+    subgraph = G
+
+# Add to PyVis
+for node, attrs in subgraph.nodes(data=True):
+    size = 20 if attrs.get('type') == 'article' else 10
+    if attrs.get('type') == 'article':
+        size = min(50, 10 + attrs.get('citations', 0) / 10)
+
+    net.add_node(node,
+                 label=attrs.get('title', attrs.get('name', attrs.get('term', str(node))))[:50],
+                 color=color_map.get(attrs.get('type'), 'gray'),
+                 size=size,
+                 title=f"Type: {attrs.get('type')}\nCommunity: {attrs.get('community')}",
+                 group=attrs.get('community'))
+
+for u, v, attrs in subgraph.edges(data=True):
+    if net.get_node(u) and net.get_node(v):
+        net.add_edge(u, v,
+                    title=attrs.get('relation', ''),
+                    width=1 if attrs.get('relation') != 'SEMANTICALLY_SIMILAR' else 0.5)
+
+net.force_atlas_2based(gravity=-50, central_gravity=0.01, spring_length=100)
+net.save_graph("lis_knowledge_graph.html")
+print("✅ Saved visualization to lis_knowledge_graph.html")
+
+# STEP 10: Export to Neo4j (Optional)
+from neo4j import GraphDatabase
+
+def export_to_neo4j(uri, user, password):
+    driver = GraphDatabase.driver(uri, auth=(user, password))
+    with driver.session() as session:
+        session.run("MATCH (n) DETACH DELETE n")  # Clear existing
+
+        # Create constraints
+        session.run("CREATE CONSTRAINT IF NOT EXISTS FOR (a:Article) REQUIRE a.id IS UNIQUE")
+
+        # Bulk insert articles
+        articles = []
+        for node, attrs in G.nodes(data=True):
+            if attrs.get('type') == 'article':
+                articles.append({
+                    'id': node,
+                    'title': attrs.get('title', ''),
+                    'year': attrs.get('year', 0),
+                    'community': attrs.get('community', -1)
+                })
+
+        session.run("""
+            UNWIND $articles as art
+            CREATE (a:Article {id: art.id, title: art.title, year: art.year, community: art.community})
+        """, articles=articles[:1000])  # Batch size
+
+    driver.close()
+    print("✅ Exported to Neo4j")
+
+# STEP 11: Generate Statistics
+print("\n📊 KNOWLEDGE GRAPH STATISTICS")
+print(f"Total Articles: {len([n for n, d in G.nodes(data=True) if d.get('type') == 'article'])}")
+print(f"Total Authors: {len([n for n, d in G.nodes(data=True) if d.get('type') == 'author'])}")
+print(f"Total Keywords: {len([n for n, d in G.nodes(data=True) if d.get('type') == 'keyword'])}")
+print(f"Total Relationships: {G.number_of_edges()}")
+print(f"Communities Detected: {len(set(community_map.values()))}")
+
+# Centrality Analysis
+print("\n🏆 Top Influential Articles (by connections):")
+centrality = nx.degree_centrality(G)
+top_articles = [(n, c, G.nodes[n].get('title', ''))
+                for n, c in centrality.items()
+                if G.nodes[n].get('type') == 'article']
+for node, cent, title in sorted(top_articles, key=lambda x: x[1], reverse=True)[:5]:
+    print(f"  - {title[:80]}... (Centrality: {cent:.3f})")
+
+files.download("lis_knowledge_graph.html")
